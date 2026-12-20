@@ -1369,7 +1369,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    uint nearest;
     AtlasTile tile;
     uint grayscale;
     float opacity;
@@ -1383,6 +1383,7 @@ struct PolychromeSpriteFragmentInput {
     float4 position: SV_Position;
     float2 tile_position: POSITION;
     nointerpolation float opacity: TEXCOORD1;
+    nointerpolation uint nearest: TEXCOORD2;
 };
 
 StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
@@ -1397,7 +1398,10 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;
-    output.tile_position = tile_position;
+    output.tile_position = sprite.nearest != 0u
+        ? float2(sprite.tile.bounds.origin) + vertex.unit_vertex * float2(sprite.tile.bounds.size)
+        : tile_position;
+    output.nearest = sprite.nearest;
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
     output.opacity = sprite.opacity;
@@ -1405,7 +1409,14 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
 }
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
+    // Atlas images have one mip level. Explicit LOD keeps derivatives out
+    // of the per-sprite branch and lets sharp draws fetch one texel.
+    float4 color;
+    [branch] if (input.nearest != 0u) {
+        color = t_sprite.Load(int3(int2(input.tile_position), 0));
+    } else {
+        color = t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return float4(color.rgb, color.a * input.opacity);
     }

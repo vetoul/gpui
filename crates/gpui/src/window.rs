@@ -1510,6 +1510,25 @@ impl WindowGlyphCache {
     }
 }
 
+/// How to sample an image when its display size differs from its pixel size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageSampling {
+    /// Interpolate neighboring pixels.
+    #[default]
+    Linear,
+    /// Use the closest pixel, for example when magnifying a pixel grid.
+    Nearest,
+}
+
+/// Per-draw settings for [`Window::paint_image_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImagePaintOptions {
+    /// Convert the image to grayscale when drawing it.
+    pub grayscale: bool,
+    /// Choose how to scale the image without changing its atlas entry.
+    pub sampling: ImageSampling,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -5923,6 +5942,33 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_with_options(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            frame_index,
+            ImagePaintOptions {
+                grayscale,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Paint a raster image with explicit sampling during the paint phase.
+    /// Position and scale the image according to `image_bounds` and clip it
+    /// to `bounds`. See [`Self::paint_image`] for the default linear filter.
+    ///
+    /// Panics if `frame_index` is invalid.
+    pub fn paint_image_with_options(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        options: ImagePaintOptions,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -5992,10 +6038,17 @@ impl Window {
             let max_x = tile_origin_x + tile_width;
             let max_y = tile_origin_y + tile_height;
 
-            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x);
-            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y);
-            let clamped_width = sub_width.min(max_x - clamped_origin_x).max(0);
-            let clamped_height = sub_height.min(max_y - clamped_origin_y).max(0);
+            // A sliver of a magnified image can round to zero texels, with
+            // its origin at the exclusive end of the tile. A nearest load
+            // there would read the neighboring atlas allocation.
+            let min_extent = i32::from(options.sampling == ImageSampling::Nearest);
+            if tile_width < min_extent || tile_height < min_extent {
+                return Ok(());
+            }
+            let clamped_origin_x = sub_origin_x.clamp(tile_origin_x, max_x - min_extent);
+            let clamped_origin_y = sub_origin_y.clamp(tile_origin_y, max_y - min_extent);
+            let clamped_width = sub_width.clamp(min_extent, max_x - clamped_origin_x);
+            let clamped_height = sub_height.clamp(min_extent, max_y - clamped_origin_y);
 
             AtlasTile {
                 bounds: Bounds {
@@ -6017,8 +6070,8 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
-            grayscale: grayscale.into(),
+            pad: u32::from(options.sampling == ImageSampling::Nearest),
+            grayscale: options.grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,
             corner_radii,
@@ -8922,14 +8975,14 @@ mod tests {
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
-        FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
-        KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
-        prelude::FluentBuilder as _, px, size,
+        FocusHandle, FontId, GlyphId, ImagePaintOptions, ImageSampling, InputEvent as _,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _,
+        PlatformInput, Point, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+        RequestFrameOptions, ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled,
+        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla,
+        point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -11917,6 +11970,69 @@ mod tests {
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 1)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(animation_id, 2)));
+    }
+
+    #[gpui::test]
+    fn image_sampling_is_per_draw_and_shares_atlas_storage(cx: &mut TestAppContext) {
+        struct SamplingView(Arc<RenderImage>);
+
+        impl Render for SamplingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let image = self.0.clone();
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        window
+                            .paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                image.clone(),
+                                0,
+                                false,
+                            )
+                            .unwrap();
+                        let options = ImagePaintOptions {
+                            sampling: ImageSampling::Nearest,
+                            grayscale: true,
+                        };
+                        let corner = Bounds::new(
+                            bounds.origin + point(px(63.), px(63.)),
+                            size(px(1.), px(1.)),
+                        );
+                        for crop in [bounds, corner] {
+                            window
+                                .paint_image_with_options(
+                                    crop,
+                                    bounds,
+                                    Corners::default(),
+                                    image.clone(),
+                                    0,
+                                    options,
+                                )
+                                .unwrap();
+                        }
+                    },
+                )
+                .size(px(64.))
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| SamplingView(make_test_render_image(1, 8, 8)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let sprites = &window.rendered_frame.scene.polychrome_sprites;
+            assert_eq!(sprites.len(), 3);
+            assert_eq!(sprites[0].pad, 0);
+            assert_eq!(sprites[1].pad, 1);
+            assert_eq!(sprites[1].grayscale, true.into());
+            assert_eq!(sprites[0].tile.texture_id, sprites[1].tile.texture_id);
+            assert_eq!(sprites[0].tile.bounds, sprites[1].tile.bounds);
+            let full = sprites[0].tile.bounds;
+            let crop = sprites[2].tile.bounds;
+            assert_eq!(crop.size, size(DevicePixels(1), DevicePixels(1)));
+            assert_eq!(crop.bottom_right(), full.bottom_right());
+        });
     }
 
     #[gpui::test]

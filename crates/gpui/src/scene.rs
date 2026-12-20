@@ -1149,6 +1149,9 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
+    /// Previously unused alignment word. Set to 1 for nearest-neighbor
+    /// sampling and 0 for linear sampling. Retain the public field name
+    /// so existing sprite initializers and the renderer layout stay valid.
     pub pad: u32,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,

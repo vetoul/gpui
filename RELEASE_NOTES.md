@@ -42,6 +42,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Choose nearest-neighbor or linear sampling per image draw with `Window::paint_image_with_options`.
+
 ### Changed
 
 ### Fixed
