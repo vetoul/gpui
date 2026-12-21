@@ -1398,9 +1398,7 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
 
     PolychromeSpriteFragmentInput output;
     output.position = device_position;
-    output.tile_position = sprite.nearest != 0u
-        ? float2(sprite.tile.bounds.origin) + vertex.unit_vertex * float2(sprite.tile.bounds.size)
-        : tile_position;
+    output.tile_position = tile_position;
     output.nearest = sprite.nearest;
     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
@@ -1413,7 +1411,14 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     // of the per-sprite branch and lets sharp draws fetch one texel.
     float4 color;
     [branch] if (input.nearest != 0u) {
-        color = t_sprite.Load(int3(int2(input.tile_position), 0));
+        // Interpolating atlas coordinates can round a boundary to either
+        // side as the same image moves between atlas slots. Pick a texel
+        // in sprite space first, then add the integer atlas origin.
+        PolychromeSprite image = poly_sprites[input.sprite_id & ~SIMPLE_PRIMITIVE_FLAG];
+        AtlasBounds tile = image.tile.bounds;
+        float2 local = (input.position.xy - image.bounds.origin) * float2(tile.size) / image.bounds.size;
+        int2 pixel = clamp(int2(local), int2(0, 0), tile.size - 1);
+        color = t_sprite.Load(int3(tile.origin + pixel, 0));
     } else {
         color = t_sprite.SampleLevel(s_sprite, input.tile_position, 0);
     }
